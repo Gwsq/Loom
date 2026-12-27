@@ -55,6 +55,7 @@ pub(super) struct Source {
     joined: Vec<Rc<Lens>>,
     id: u64,
     items: Range<usize>,
+    skip: Vec<usize>,
     fades: Vec<(Range<usize>, drawing::ExitOpacity)>,
 }
 
@@ -119,7 +120,8 @@ pub(super) fn walk(
             fades.push((item(range.start)?..item(range.end)?, track.clone()));
         }
         let lenses = batch.lenses[base..].iter().filter(|(at, _)| (start..end).contains(at)).cloned().collect();
-        batch.sources.push(Source { lenses, joined, id: source.id, items: start..end, fades });
+        let skip = batch.exit_skips.iter().copied().filter(|at| (start..end).contains(at)).collect();
+        batch.sources.push(Source { lenses, joined, id: source.id, items: start..end, skip, fades });
     }
     Ok(())
 }
@@ -241,6 +243,9 @@ impl Groups {
                         }
                         let mut fades = source.fades.iter().peekable();
                         for (index, item) in source.items.clone().zip(items) {
+                            if source.skip.contains(&index) {
+                                continue;
+                            }
                             let mut shape = copy_shape(&item.shape, record, &mut s.frame, 0, Default::default())?;
                             if let Some((factor, center)) = zoom {
                                 rescale(&mut shape, factor, center);
@@ -578,5 +583,77 @@ mod tests {
         assert_eq!(stops[1].1.a, 64. / 255.);
         let Shape::Quad(_, _, _, _, border) = quad else { panic!() };
         assert_eq!(border.a, 102. / 255.);
+    }
+
+    #[test]
+    fn skipped_hosted_media_items_are_not_replayed() {
+        use super::super::super::{self as host, Fill};
+        use super::super::{DisplayList, Stage, rect};
+        use loom_render::drawing::{ExitSample, Scene as DrawingScene};
+        let bounds = gpui::Bounds {
+            origin: gpui::point(gpui::px(0.), gpui::px(0.)),
+            size: gpui::size(gpui::px(24.), gpui::px(24.)),
+        };
+        let mut local = Stage::default();
+        host::swap(&mut local);
+        host::begin(rect(0., 0., 64., 64.), 1.);
+        let quad = Shape::Quad(
+            bounds,
+            Default::default(),
+            Fill::Solid(gpui::black()),
+            Default::default(),
+            Default::default(),
+        );
+        let data = std::sync::Arc::new(gpui::RenderImage::from_frames(std::iter::empty()));
+        let image = Shape::Image(crate::desktop::media::Draw::fitted(
+            bounds,
+            Default::default(),
+            data,
+        ));
+        host::stage(|s| {
+            s.frame.items.push(Item { clip: bounds, curve: Default::default(), shape: quad });
+            s.frame.items.push(Item { clip: bounds, curve: Default::default(), shape: image });
+        });
+        let recorded = host::end().frame.clone().unwrap();
+        let pic_frame = Frame { x: 0., y: 0., width: 24., height: 24. };
+        let groups = Groups {
+            previous: vec![(
+                Source {
+                    lenses: Vec::new(),
+                    joined: Vec::new(),
+                    id: 42,
+                    items: 0..2,
+                    skip: vec![1],
+                    fades: Vec::new(),
+                },
+                recorded,
+            )],
+        };
+        let mut scene = DrawingScene::default();
+        let sample = ExitSample {
+            id: 42,
+            scope: Some(0),
+            host: None,
+            before: None,
+            sinks: false,
+            frame: pic_frame,
+            pose: loom_render::motion::element_transition::Pose {
+                offset: loom_render::motion::Point { x: 0., y: 0. },
+                scale: 1.,
+                opacity: 0.5,
+                blur_radius: 0.,
+                blur_own: 0.,
+            },
+            zoom: None,
+            time: 0.05,
+        };
+        scene.exits.samples.push(sample);
+        host::begin(rect(0., 0., 64., 64.), 1.);
+        let mut batch = Batch::new(DisplayList::default(), false);
+        groups.draw(&scene, &mut batch, false, None, |_| true).unwrap();
+        let built = host::end();
+        host::swap(&mut local);
+        assert_eq!(built.items().len(), 1);
+        assert!(matches!(built.items()[0].shape, Shape::Quad(..)));
     }
 }

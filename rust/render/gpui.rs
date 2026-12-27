@@ -288,6 +288,7 @@ fn flush_specks(batch: &mut Vec<LoomSpeck>) {
 struct Batch<'a> {
     previous: Option<&'a exit_groups::Groups>,
     sources: Vec<exit_groups::Source>,
+    exit_skips: Vec<usize>,
     lenses: Vec<(usize, std::rc::Rc<exit_groups::Lens>)>,
     joined: Vec<(usize, std::rc::Rc<exit_groups::Lens>)>,
     former: Option<&'a swap_groups::Groups>,
@@ -314,6 +315,7 @@ impl<'a> Batch<'a> {
             retrying: false,
             previous: None,
             sources: Vec::new(),
+            exit_skips: Vec::new(),
             lenses: Vec::new(),
             joined: Vec::new(),
             former: None,
