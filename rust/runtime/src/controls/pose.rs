@@ -6,6 +6,7 @@ use crate::{
     session::EvaluatedProperty,
     values::{Result, Values},
 };
+use loom_motion::transforms::Matrix;
 
 fn anchor(values: Values<'_>, value: Value, rtl: bool) -> Result<Point> {
     let mut p = Point { x: 0.5, y: 0.5 };
@@ -51,6 +52,8 @@ pub(super) fn project(
     mut frame: Frame,
     padding: Insets,
     pose: Pose,
+    own_matrix: Option<Matrix>,
+    leaning: Option<Matrix>,
 ) -> Result<ProjectivePose> {
     let read = |key| {
         props
@@ -85,13 +88,45 @@ pub(super) fn project(
         frame.width = (frame.width - padding.horizontal()).max(0.);
         frame.height = (frame.height - padding.vertical()).max(0.);
     }
-    Ok(matrix(
-        pose,
-        Point {
-            x: frame.x + frame.width * center.x,
-            y: frame.y + frame.height * center.y,
-        },
-    ))
+    let center = Point {
+        x: frame.x + frame.width * center.x,
+        y: frame.y + frame.height * center.y,
+    };
+    let mut out = matrix(pose, center);
+    for m in own_matrix.into_iter().chain(leaning) {
+        out = compose(out, from_matrix(m, center));
+    }
+    Ok(out)
+}
+
+fn from_matrix(m: Matrix, center: Point) -> ProjectivePose {
+    ProjectivePose {
+        center,
+        xx: m.0[0],
+        xy: m.0[1],
+        xw: m.0[3],
+        yx: m.0[4],
+        yy: m.0[5],
+        yw: m.0[7],
+        tx: m.0[12],
+        ty: m.0[13],
+        tw: m.0[15],
+    }
+}
+
+fn compose(a: ProjectivePose, b: ProjectivePose) -> ProjectivePose {
+    ProjectivePose {
+        center: a.center,
+        xx: b.xx * a.xx + b.yx * a.xy + b.tx * a.xw,
+        xy: b.xy * a.xx + b.yy * a.xy + b.ty * a.xw,
+        xw: b.xw * a.xx + b.yw * a.xy + b.tw * a.xw,
+        yx: b.xx * a.yx + b.yx * a.yy + b.tx * a.yw,
+        yy: b.xy * a.yx + b.yy * a.yy + b.ty * a.yw,
+        yw: b.xw * a.yx + b.yw * a.yy + b.tw * a.yw,
+        tx: b.xx * a.tx + b.yx * a.ty + b.tx * a.tw,
+        ty: b.xy * a.tx + b.yy * a.ty + b.ty * a.tw,
+        tw: b.xw * a.tx + b.yw * a.ty + b.tw * a.tw,
+    }
 }
 
 fn matrix(pose: Pose, center: Point) -> ProjectivePose {
@@ -188,5 +223,64 @@ mod tests {
         )];
         tree.poses = &singular;
         assert!(walk.first(&tree, 0, point, |_| true).is_none());
+    }
+
+    #[test]
+    fn projective_tilt_matrix_maps_screen_point_back_to_local_frame() {
+        let frame = Frame {
+            x: 0.,
+            y: 0.,
+            width: 100.,
+            height: 100.,
+        };
+        let mut nodes = [
+            HitNode {
+                frame,
+                children: TableRange { start: 0, count: 1 },
+                moved_child: true,
+                escapes_frame: true,
+                ..Default::default()
+            },
+            HitNode {
+                frame,
+                parent: Some(0),
+                pose: Some(0),
+                ..Default::default()
+            },
+        ];
+        let mut tilt = Matrix::IDENTITY;
+        tilt.0[11] = -1. / 500.;
+        let tilt = tilt.rotated(0.6, [0., 1., 0.]);
+        let poses = [compose(
+            matrix(Pose::default(), Point { x: 50., y: 50. }),
+            from_matrix(tilt, Point { x: 50., y: 50. }),
+        )];
+        let tree = HitTree {
+            nodes: &mut nodes,
+            edges: &[HitEdge {
+                child: 1,
+                pinned_shift: None,
+            }],
+            poses: &poses,
+            lazy: &[],
+            offsets: &[],
+            grid_starts: &[],
+            row_edges: &[],
+            content_poses: &[],
+        };
+        let mut walk = HitWalk::default();
+        // Local (90, 50) -> dx = 40 relative to center (50, 50).
+        // Under yaw 0.6 and perspective 500, x' = 40 * cos(0.6), w' = 1 - (-40 * sin(0.6)?)
+        let dx = 40.;
+        let m = tilt.0;
+        let w = dx * m[3] + m[15];
+        let screen = Point {
+            x: 50. + (dx * m[0] + m[12]) / w,
+            y: 50. + (dx * m[1] + m[13]) / w,
+        };
+        let Hit { instance, point } = walk.first(&tree, 0, screen, |_| true).unwrap();
+        assert_eq!(instance, 1);
+        assert!((point.x - 90.).abs() < 1e-9);
+        assert!((point.y - 50.).abs() < 1e-9);
     }
 }

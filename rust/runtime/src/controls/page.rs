@@ -321,7 +321,18 @@ impl ControlPage {
                 target.control.busy |= self.targets[parent as usize].control.busy;
             }
             let pose = page.pose(e);
-            if pose != crate::display::Pose::default() && !node.transparent {
+            let effects = (!node.transparent).then(|| page.effects.get(&e)).flatten();
+            let own_matrix = effects.and_then(|fx| fx.matrix.as_deref()).copied();
+            let leaning = effects
+                .and_then(|fx| fx.tilt.as_deref())
+                .and_then(|tilt| {
+                    page.tilts
+                        .look(e, tilt, [n.frame.width, n.frame.height], page.layout.scale.max(1.))
+                        .matrix
+                });
+            if (pose != crate::display::Pose::default() || own_matrix.is_some() || leaning.is_some())
+                && !node.transparent
+            {
                 node.pose = Some(self.poses.len() as u32);
                 self.poses.push(super::pose::project(
                     session.values(),
@@ -331,6 +342,8 @@ impl ControlPage {
                     n.frame,
                     tree.style(e).padding,
                     pose,
+                    own_matrix,
+                    leaning,
                 )?);
             }
             match target.control.kind {
@@ -442,11 +455,12 @@ impl ControlPage {
     }
 
     pub(crate) fn keeps(&self, session: &Session<'_>, page: &PageLayout) -> bool {
-        self.ready && self.read == Some((session.revision(), page.shape()))
+        self.ready && self.read == Some((session.revision(), page.shape())) && page.tilts.is_empty()
     }
 
     pub(crate) fn is_untouched(&self, session: &Session<'_>, page: &PageLayout) -> bool {
-        self.read.is_some_and(|(read, [serial, laid, shape])| {
+        page.tilts.is_empty()
+            && self.read.is_some_and(|(read, [serial, laid, shape])| {
             let now = session.revision();
             laid == read
                 && now == read + 1
