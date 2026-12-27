@@ -2363,6 +2363,44 @@ LOOM_MATERIAL(stripe) {
 }
 
 #[test]
+fn capture_frame_refines_heavy_3d_shaders_to_full_resolution() {
+    use loom_render::scene_pictures::ScenePictures;
+    use loom_runtime::page::{Page, Surface};
+    let source = r##"
+Scene3D(camera: .ortho(size: 2, position: [0, 0, 5]), paused: true) {
+    Mesh(.box).size([4, 4, 0.2]).material(.shader("stripe"))
+}.frame(width: 96, height: 96)
+shader stripe """
+LOOM_MATERIAL(stripe) {
+    float v = 0.0;
+    for (int i = 0; i < 128; i++) {
+        float t = surface.local.x * float(i + 1) * 19.0 + surface.local.y * 7.0;
+        v += (sin(t) + cos(t) + sin(t * 2.0) + cos(t * 2.0) + sin(t * 3.0) + cos(t * 3.0) + sin(t * 4.0) + cos(t * 4.0)) * 0.0004;
+    }
+    return half4(half3(0.5 + v, 0.2, 0.8), 1.0);
+}
+"""
+"##;
+    let bytes = compiled(source);
+    let surface = Surface { viewport: Size { width: 96., height: 96. }, ..Surface::default() };
+    let page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut Room).unwrap();
+    let snap = page.snapshot().unwrap();
+    let mut progressive = ScenePictures::default();
+    assert!(progressive.prepare(&snap, 1.).unwrap());
+    assert!(progressive.refining());
+    let coarse = progressive.images()[0].pixels.clone();
+    while progressive.refining() {
+        assert!(progressive.prepare(&snap, 1.).unwrap());
+    }
+    let refined = progressive.images()[0].pixels.clone();
+    assert_ne!(coarse, refined);
+    let mut captured = ScenePictures::default();
+    assert!(captured.prepare_frame(&snap, 1., true).unwrap());
+    assert!(!captured.refining());
+    assert_eq!(captured.images()[0].pixels, refined);
+}
+
+#[test]
 fn matched_geometry_departs_from_the_animated_scene_frame() {
     use loom_runtime::{
         display::Step,
