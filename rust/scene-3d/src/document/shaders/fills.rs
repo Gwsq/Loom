@@ -410,6 +410,28 @@ fn sample_texture(tex: &ShaderTexture, uv: [f32; 2]) -> [f32; 4] {
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * below)
 }
 
+fn sample_fill_image(img: &FillImage, uv: [f32; 2]) -> [f32; 4] {
+    if !uv.iter().all(|v| v.is_finite()) || img.width == 0 || img.height == 0 {
+        return [0.; 4];
+    }
+    let x = uv[0].clamp(0., 1.) * img.width as f32 - 0.5;
+    let y = uv[1].clamp(0., 1.) * img.height as f32 - 0.5;
+    let (left, top) = (x.floor(), y.floor());
+    let (right, below) = (x - left, y - top);
+    let at = |cx: i32, cy: i32| -> [f32; 4] {
+        let cx = cx.clamp(0, img.width as i32 - 1) as usize;
+        let cy = cy.clamp(0, img.height as i32 - 1) as usize;
+        let i = (cy * img.width + cx) * 4;
+        [0, 1, 2, 3].map(|c| f32::from(img.pixels[i + c]) / 255.)
+    };
+    let row = |ry: i32| -> [f32; 4] {
+        let (a, b) = (at(left as i32, ry), at(left as i32 + 1, ry));
+        std::array::from_fn(|i| a[i] + (b[i] - a[i]) * right)
+    };
+    let (a, b) = (row(top as i32), row(top as i32 + 1));
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * below)
+}
+
 struct Kept {
     shader: SceneShader,
     size: [f64; 2],
@@ -563,11 +585,86 @@ impl DocumentFills {
         if let Some(instances) = shader.instances.as_deref() {
             return self.render_instances(session, shader, instances, size, scale, atlas);
         }
+        if !shader.passes.is_empty() {
+            return self.keep_chain(session, element, shader, size, scale);
+        }
         let program = self
             .programs
             .lookup(session.values(), &shader.name, Kind::Fill)?;
         let cost = Coster::cost(&program);
         self.keep(element, cost, shader, size, scale, || Machine::with_slopes(&program).ok())
+    }
+
+    fn keep_chain(
+        &mut self,
+        session: &Session<'_>,
+        element: Option<InstanceId>,
+        shader: &SceneShader,
+        size: [f64; 2],
+        scale: f64,
+    ) -> Option<FillImage> {
+        let base_program = self
+            .programs
+            .lookup(session.values(), &shader.name, Kind::Fill)?;
+        let base_cost = Coster::cost(&base_program);
+        let mut steps = Vec::with_capacity(shader.passes.len());
+        let mut total_cost = f64::from(base_cost as f32 / 16.);
+        for pass in &shader.passes {
+            let Some(name) = pass.name.as_deref() else {
+                continue;
+            };
+            let program = self.programs.lookup(session.values(), name, Kind::Fill)?;
+            let cost = Coster::cost(&program);
+            total_cost += f64::from(cost as f32 / 16.) * f64::from(pass.scale[0] * pass.scale[1]);
+            steps.push((program, cost, pass.arguments, pass.scale));
+        }
+        let whole = self.sides((total_cost * 16.).round() as u64, shader, size, scale)?;
+        if let Some(kept) = element.and_then(|element| self.kept.get_mut(&element))
+            && kept.size == size
+            && [kept.image.width, kept.image.height] == whole
+            && kept.shader == *shader
+        {
+            kept.shown = true;
+            return Some(kept.image.clone());
+        }
+        let mut before = self.draw_step(
+            Machine::with_slopes(&base_program).ok()?,
+            base_cost,
+            &shader.arguments,
+            shader.seconds,
+            shader.moving,
+            &shader.textures,
+            whole,
+            size,
+            None,
+        )?;
+        for (program, cost, args, pass_scale) in steps {
+            let across = ((whole[0] as f64) * f64::from(pass_scale[0])).round().max(1.) as usize;
+            let down = ((whole[1] as f64) * f64::from(pass_scale[1])).round().max(1.) as usize;
+            before = self.draw_step(
+                Machine::with_slopes(&program).ok()?,
+                cost,
+                &args,
+                shader.seconds,
+                shader.moving,
+                &shader.textures,
+                [across, down],
+                size,
+                Some(&before),
+            )?;
+        }
+        if let Some(element) = element {
+            self.kept.insert(
+                element,
+                Kept {
+                    shader: shader.clone(),
+                    size,
+                    image: before.clone(),
+                    shown: true,
+                },
+            );
+        }
+        Some(before)
     }
 
     fn keep(
@@ -769,14 +866,40 @@ impl DocumentFills {
 
     fn draw(
         &mut self,
-        mut machine: Machine<16>,
+        machine: Machine<16>,
         raw_cost: u64,
         shader: &SceneShader,
         size: [f64; 2],
         scale: f64,
     ) -> Option<FillImage> {
-        let [width, height] = self.sides(raw_cost, shader, size, scale)?;
-        if shader.moving {
+        let sides = self.sides(raw_cost, shader, size, scale)?;
+        self.draw_step(
+            machine,
+            raw_cost,
+            &shader.arguments,
+            shader.seconds,
+            shader.moving,
+            &shader.textures,
+            sides,
+            size,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_step(
+        &mut self,
+        mut machine: Machine<16>,
+        raw_cost: u64,
+        arguments: &[[f32; 4]; 8],
+        seconds: f32,
+        moving: bool,
+        textures: &[Option<ShaderTexture>; 2],
+        [width, height]: [usize; 2],
+        size: [f64; 2],
+        before: Option<&FillImage>,
+    ) -> Option<FillImage> {
+        if moving {
             self.spent += f64::from(raw_cost as f32 / 16.) * (width * height) as f64;
         }
         self.remaining = self.remaining.checked_sub(width * height)?;
@@ -791,14 +914,14 @@ impl DocumentFills {
             Input::TargetSize,
             &[(size[0] * density[0]).ceil(), (size[1] * density[1]).ceil()],
         );
-        machine.set(Input::Time, &[shader.seconds]);
-        for (i, &arg) in shader.arguments.iter().enumerate() {
+        machine.set(Input::Time, &[seconds]);
+        for (i, &arg) in arguments.iter().enumerate() {
             machine.set_argument(i, arg);
         }
         let mut sampler = |image: Image, uv: [f32; 2], _: Option<f32>| match image {
-            Image::Input0 => shader.textures[0].as_ref().map_or([0.; 4], |t| sample_texture(t, uv)),
-            Image::Input1 => shader.textures[1].as_ref().map_or([0.; 4], |t| sample_texture(t, uv)),
-            _ => [0.; 4],
+            Image::Input0 => textures[0].as_ref().map_or([0.; 4], |t| sample_texture(t, uv)),
+            Image::Input1 => textures[1].as_ref().map_or([0.; 4], |t| sample_texture(t, uv)),
+            _ => before.map_or([0.; 4], |img| sample_fill_image(img, uv)),
         };
         let (across, down) = if machine.has_slopes() { (8, 2) } else { (16, 1) };
         let mut pixels = vec![0; width * height * 4];
@@ -865,6 +988,7 @@ mod tests {
             arguments: Default::default(),
             seconds: 0.,
             moving: false,
+            passes: Vec::new(),
             blurs: Vec::new(),
             starts: Vec::new(),
             columns: 0,
@@ -898,6 +1022,7 @@ mod tests {
             arguments: Default::default(),
             seconds,
             moving: true,
+            passes: Vec::new(),
             blurs: Vec::new(),
             starts: Vec::new(),
             columns: 0,
@@ -951,6 +1076,7 @@ mod tests {
             arguments: Default::default(),
             seconds: 0.,
             moving: false,
+            passes: Vec::new(),
             blurs: Vec::new(),
             starts: Vec::new(),
             columns: 0,
@@ -1013,6 +1139,7 @@ mod tests {
             arguments: Default::default(),
             seconds: 0.,
             moving: false,
+            passes: Vec::new(),
             blurs: Vec::new(),
             starts: Vec::new(),
             columns: 0,
@@ -1079,5 +1206,79 @@ mod tests {
         assert_eq!(&packed[16..20], &[0.0, 0.0, 4.0, 4.0]);
         assert_eq!(packed[24], 0.0);
         assert_eq!(atlas.sample([0.5, 0.5]), [1.0; 4]);
+    }
+
+    #[test]
+    fn draw_step_samples_previous_fill_image_at_fractional_scale() {
+        use loom_shader_program::{Expr, Function, Program, Stmt, Type};
+        let base_program = Program {
+            kind: Kind::Fill,
+            globals: vec![],
+            global_values: vec![],
+            functions: vec![Function {
+                parameters: 0,
+                locals: vec![],
+                returns: Type::FLOAT4,
+                body: vec![Stmt::Result(Some(Expr::Construct(
+                    Type::FLOAT4,
+                    vec![
+                        Expr::Float(0.25),
+                        Expr::Float(0.5),
+                        Expr::Float(0.75),
+                        Expr::Float(1.0),
+                    ],
+                )))],
+            }],
+        };
+        let mut fills = DocumentFills {
+            remaining: 1024,
+            ..Default::default()
+        };
+        let shader = SceneShader {
+            name: "base".into(),
+            arguments: Default::default(),
+            seconds: 0.,
+            moving: false,
+            passes: Vec::new(),
+            blurs: Vec::new(),
+            starts: Vec::new(),
+            columns: 0,
+            textures: [None, None],
+            instances: None,
+            glyph_atlas: None,
+        };
+        let base = fills
+            .draw_step(
+                Machine::new(&base_program).unwrap(),
+                Coster::cost(&base_program),
+                &shader.arguments,
+                shader.seconds,
+                shader.moving,
+                &shader.textures,
+                [8, 8],
+                [8., 8.],
+                None,
+            )
+            .unwrap();
+        let sampled = sample_fill_image(&base, [0.5, 0.5]);
+        assert!((sampled[0] - 0.25).abs() < 0.02);
+        assert!((sampled[1] - 0.5).abs() < 0.02);
+        assert!((sampled[2] - 0.75).abs() < 0.02);
+        assert!((sampled[3] - 1.0).abs() < 0.02);
+        let scaled = fills
+            .draw_step(
+                Machine::new(&base_program).unwrap(),
+                Coster::cost(&base_program),
+                &shader.arguments,
+                shader.seconds,
+                shader.moving,
+                &shader.textures,
+                [2, 2],
+                [8., 8.],
+                Some(&base),
+            )
+            .unwrap();
+        assert_eq!([scaled.width, scaled.height], [2, 2]);
+        assert_eq!(scaled.pixels.len(), 16);
     }
 }
