@@ -92,11 +92,16 @@ pub(super) fn project(
         x: frame.x + frame.width * center.x,
         y: frame.y + frame.height * center.y,
     };
-    let mut out = matrix(pose, center);
-    for m in own_matrix.into_iter().chain(leaning) {
-        out = compose(out, from_matrix(m, center));
-    }
-    Ok(out)
+    let combined = match (leaning, own_matrix) {
+        (Some(leaning), Some(own_matrix)) => Some(leaning.concat(own_matrix)),
+        (Some(m), None) | (None, Some(m)) => Some(m),
+        (None, None) => None,
+    };
+    let pose = matrix(pose, center);
+    Ok(match combined {
+        Some(m) => compose(from_matrix(m, center), pose),
+        None => pose,
+    })
 }
 
 fn from_matrix(m: Matrix, center: Point) -> ProjectivePose {
@@ -269,8 +274,6 @@ mod tests {
             content_poses: &[],
         };
         let mut walk = HitWalk::default();
-        // Local (90, 50) -> dx = 40 relative to center (50, 50).
-        // Under yaw 0.6 and perspective 500, x' = 40 * cos(0.6), w' = 1 - (-40 * sin(0.6)?)
         let dx = 40.;
         let m = tilt.0;
         let w = dx * m[3] + m[15];
@@ -282,5 +285,135 @@ mod tests {
         assert_eq!(instance, 1);
         assert!((point.x - 90.).abs() < 1e-9);
         assert!((point.y - 50.).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pose_applies_after_leaning_and_own_matrix() {
+        let frame = Frame {
+            x: 0.,
+            y: 0.,
+            width: 100.,
+            height: 100.,
+        };
+        let mut nodes = [
+            HitNode {
+                frame,
+                children: TableRange { start: 0, count: 1 },
+                moved_child: true,
+                escapes_frame: true,
+                ..Default::default()
+            },
+            HitNode {
+                frame,
+                parent: Some(0),
+                pose: Some(0),
+                ..Default::default()
+            },
+        ];
+        let mut yaw = Matrix::IDENTITY;
+        yaw.0[11] = -1. / 500.;
+        let leaning = yaw.rotated(0.5, [0., 1., 0.]);
+        let own_matrix = Matrix::IDENTITY.rotated(-0.5, [0., 1., 0.]);
+        let pose = Pose {
+            offset: [12., -8.],
+            scale: [2., 1., 1.],
+            ..Default::default()
+        };
+        let combined = leaning.concat(own_matrix);
+        let center = Point { x: 50., y: 50. };
+        let poses = [compose(from_matrix(combined, center), matrix(pose, center))];
+        let tree = HitTree {
+            nodes: &mut nodes,
+            edges: &[HitEdge {
+                child: 1,
+                pinned_shift: None,
+            }],
+            poses: &poses,
+            lazy: &[],
+            offsets: &[],
+            grid_starts: &[],
+            row_edges: &[],
+            content_poses: &[],
+        };
+        let mut walk = HitWalk::default();
+        let dx = 30.;
+        let dy = 10.;
+        let v = [dx, dy, 0., 1.];
+        let mut t = [0.; 4];
+        for c in 0..4 {
+            t[c] = v[0] * combined.0[c]
+                + v[1] * combined.0[4 + c]
+                + v[2] * combined.0[8 + c]
+                + v[3] * combined.0[12 + c];
+        }
+        let screen = Point {
+            x: 50. + (t[0] / t[3]) * 2. + 12.,
+            y: 50. + (t[1] / t[3]) * 2. - 8.,
+        };
+        let Hit { instance, point } = walk.first(&tree, 0, screen, |_| true).unwrap();
+        assert_eq!(instance, 1);
+        assert!((point.x - (50. + dx)).abs() < 1e-9);
+        assert!((point.y - (50. + dy)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn four_by_four_composition_preserves_z_cross_terms_before_projection() {
+        let frame = Frame {
+            x: 0.,
+            y: 0.,
+            width: 100.,
+            height: 100.,
+        };
+        let mut nodes = [
+            HitNode {
+                frame,
+                children: TableRange { start: 0, count: 1 },
+                moved_child: true,
+                escapes_frame: true,
+                ..Default::default()
+            },
+            HitNode {
+                frame,
+                parent: Some(0),
+                pose: Some(0),
+                ..Default::default()
+            },
+        ];
+        let mut perspective = Matrix::IDENTITY;
+        perspective.0[11] = -1. / 400.;
+        let leaning = perspective.rotated(0.6, [0., 1., 0.]);
+        let own_matrix = Matrix::IDENTITY.rotated(0.5, [1., 0., 0.]);
+        let combined = leaning.concat(own_matrix);
+        let center = Point { x: 50., y: 50. };
+        let poses = [compose(
+            from_matrix(combined, center),
+            matrix(Pose::default(), center),
+        )];
+        let tree = HitTree {
+            nodes: &mut nodes,
+            edges: &[HitEdge {
+                child: 1,
+                pinned_shift: None,
+            }],
+            poses: &poses,
+            lazy: &[],
+            offsets: &[],
+            grid_starts: &[],
+            row_edges: &[],
+            content_poses: &[],
+        };
+        let mut walk = HitWalk::default();
+        let dx = 35.;
+        let dy = 20.;
+        let m = combined.0;
+        let w = dx * m[3] + dy * m[7] + m[15];
+        let screen = Point {
+            x: 50. + (dx * m[0] + dy * m[4] + m[12]) / w,
+            y: 50. + (dx * m[1] + dy * m[5] + m[13]) / w,
+        };
+        let Hit { instance, point } = walk.first(&tree, 0, screen, |_| true).unwrap();
+        assert_eq!(instance, 1);
+        assert!((point.x - (50. + dx)).abs() < 1e-9);
+        assert!((point.y - (50. + dy)).abs() < 1e-9);
     }
 }

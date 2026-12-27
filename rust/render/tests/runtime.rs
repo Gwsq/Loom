@@ -2664,7 +2664,6 @@ HStack(spacing: 0) {
             .1
             .to_vec()
     };
-    // Un-tilted button is x=80..100; under yaw+roll+perspective it projects to ~70.9..82.9.
     assert!(tap_at(&mut page, 95., 10.).is_empty());
     let changes = tap_at(&mut page, 75., 10.);
     assert!(!changes.is_empty(), "expected projected tap at x=75 to hit tilted button");

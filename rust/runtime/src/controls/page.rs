@@ -323,13 +323,16 @@ impl ControlPage {
             let pose = page.pose(e);
             let effects = (!node.transparent).then(|| page.effects.get(&e)).flatten();
             let own_matrix = effects.and_then(|fx| fx.matrix.as_deref()).copied();
-            let leaning = effects
+            let look = effects
                 .and_then(|fx| fx.tilt.as_deref())
-                .and_then(|tilt| {
+                .map(|tilt| {
                     page.tilts
                         .look(e, tilt, [n.frame.width, n.frame.height], page.layout.scale.max(1.))
-                        .matrix
                 });
+            if look.as_ref().is_some_and(|look| !look.is_visible) {
+                node.hidden = true;
+            }
+            let leaning = look.and_then(|look| look.matrix);
             if (pose != crate::display::Pose::default() || own_matrix.is_some() || leaning.is_some())
                 && !node.transparent
             {
