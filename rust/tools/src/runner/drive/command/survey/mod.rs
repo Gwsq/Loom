@@ -126,6 +126,17 @@ impl Visit<'_> {
                 ("value", Value::Int(duration)),
             ]))?;
             self.review(&session);
+            let mut selectors = HashMap::<&str, usize>::new();
+            for row in &session.controls {
+                if !row.visible {
+                    continue;
+                }
+                let id = row.id();
+                *selectors.entry(id).or_default() += 1;
+                if row.path != id {
+                    *selectors.entry(&row.path).or_default() += 1;
+                }
+            }
             let mut next = None;
             for (i, row) in session.controls.iter().enumerate() {
                 if !row.shown() || row.disabled {
@@ -135,7 +146,15 @@ impl Visit<'_> {
                     .into_iter()
                     .find(|v| row.actions.contains(v))
                 {
-                    let key = (verb, row.id().to_owned());
+                    let id = row.id();
+                    let selector = if selectors.get(id).copied().unwrap_or(0) > 1
+                        && selectors.get(row.path.as_str()).copied().unwrap_or(0) == 1
+                    {
+                        &row.path
+                    } else {
+                        id
+                    };
+                    let key = (verb, selector.to_owned());
                     if !self.survey.attempted.contains(&key) {
                         pending.insert(key.clone());
                         next.get_or_insert((i, key));

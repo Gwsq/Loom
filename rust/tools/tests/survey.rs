@@ -160,3 +160,41 @@ fn changed_survey_keeps_tracked_paths_relative_to_the_selected_project() {
     assert_eq!(summary.integer("findings"), Some(1));
     assert_eq!(counts(summary), wanted(2));
 }
+
+#[test]
+fn survey_exercises_repeated_visible_control_ids_by_path() {
+    let root = std::env::temp_dir().join(format!("loom-survey-dup-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("dup.loom"),
+        r#"
+state first = ""
+state second = ""
+VStack {
+    Button("First") { emit("one") }.id("save")
+    Button("Second") { emit("two") }.id("save")
+    TextField("One", text: $first).id("field")
+    TextField("Two", text: $second).id("field")
+    Button("Unique") { emit("unique") }.id("unique")
+}
+"#,
+    )
+    .unwrap();
+    let result = survey(&[
+        root.to_str().unwrap().to_owned(),
+        "--all".into(),
+        "--json".into(),
+        "--cases".into(),
+        "default,night".into(),
+        "--duration".into(),
+        "100".into(),
+    ])
+    .unwrap();
+    let summary = json::parse(result.lines().last().unwrap()).unwrap();
+    assert_eq!(summary.field("screens").as_double(), Some(1.0), "{result}");
+    assert_eq!(summary.field("cases").as_double(), Some(2.0), "{result}");
+    assert_eq!(summary.field("actions").as_double(), Some(5.0), "{result}");
+    assert!(!result.contains("refused"), "{result}");
+    fs::remove_dir_all(root).unwrap();
+}
